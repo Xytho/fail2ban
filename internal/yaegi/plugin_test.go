@@ -3,12 +3,15 @@
 package yaegi_test
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -345,6 +348,89 @@ func TestPluginLogLevelInYaegi(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPluginStreamsInYaegi checks that a streaming response (text/event-stream)
+// reaches the client through Traefik's reverse proxy when the statuscode rule
+// wraps the ResponseWriter: under Yaegi the proxy cannot flush the wrapper.
+func TestPluginStreamsInYaegi(t *testing.T) {
+	t.Parallel()
+
+	done := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		_, err := io.WriteString(w, "event: ping\n\n")
+		assert.NoError(t, err)
+
+		w.(http.Flusher).Flush()
+
+		// Keep the stream open, as a server-sent events endpoint does.
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	t.Cleanup(backend.Close)
+
+	goPath := t.TempDir()
+	copyPluginSource(t, filepath.Join("..", ".."), filepath.Join(goPath, "src", pluginImport))
+
+	i := interp.New(interp.Options{GoPath: goPath, Env: os.Environ()})
+	require.NoError(t, i.Use(stdlib.Symbols))
+
+	_, err := i.Eval(`import "` + pluginImport + `"`)
+	require.NoError(t, err)
+
+	fnCreateConfig, err := i.Eval("fail2ban.CreateConfig")
+	require.NoError(t, err)
+
+	fnNew, err := i.Eval("fail2ban.New")
+	require.NoError(t, err)
+
+	// Fill the configuration with reflection, as Traefik does.
+	cfg := fnCreateConfig.Call(nil)[0]
+	rules := cfg.Elem().FieldByName("Rules")
+	rules.FieldByName("Maxretry").SetInt(10)
+	rules.FieldByName("StatusCode").SetString("401")
+
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+
+	results := fnNew.Call([]reflect.Value{
+		reflect.ValueOf(t.Context()),
+		reflect.ValueOf(httputil.NewSingleHostReverseProxy(backendURL)),
+		cfg,
+		reflect.ValueOf("fail2ban"),
+	})
+	require.Len(t, results, 2)
+	require.Nil(t, results[1].Interface())
+
+	handler, ok := reflect.TypeAssert[http.Handler](results[0])
+	require.True(t, ok)
+
+	front := httptest.NewServer(handler)
+
+	// The handlers wait for done, so it is closed before the servers.
+	t.Cleanup(front.Close)
+	t.Cleanup(func() { close(done) })
+
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, front.URL, nil)
+	require.NoError(t, err)
+
+	resp, err := client.Do(req)
+	require.NoError(t, err, "the response headers reach the client")
+
+	t.Cleanup(func() { assert.NoError(t, resp.Body.Close()) })
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err, "the first event reaches the client")
+	assert.Equal(t, "event: ping\n", line)
 }
 
 // copyPluginSource copies the Go files that Traefik loads (no test files) to a

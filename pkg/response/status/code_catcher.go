@@ -3,6 +3,7 @@ package status
 import (
 	"bufio"
 	"fmt"
+	"mime"
 	"net"
 	"net/http"
 )
@@ -28,6 +29,9 @@ type codeCatcher struct {
 	// allowedRequest is there in case of flush when the caughtFilteredCode is
 	// set, but the request should be forwarded.
 	allowedRequest bool
+	// flushEachWrite is set when the forwarded response is a stream, see
+	// isStreaming.
+	flushEachWrite bool
 }
 
 func newCodeCatcher(rw http.ResponseWriter, httpCodeRanges HTTPCodeRanges) *codeCatcher {
@@ -70,6 +74,10 @@ func (cc *codeCatcher) Write(buf []byte) (int, error) {
 		return i, fmt.Errorf("failed to write to response: %w", err)
 	}
 
+	if cc.flushEachWrite {
+		cc.flushResponseWriter()
+	}
+
 	return i, nil
 }
 
@@ -106,6 +114,8 @@ func (cc *codeCatcher) WriteHeader(code int) {
 	// to not repeat them in case any informational status code has been written.
 	copyHeader(cc.responseWriter.Header(), cc.Header())
 
+	cc.flushEachWrite = isStreaming(cc.responseWriter.Header())
+
 	cc.responseWriter.WriteHeader(cc.code)
 	cc.headersSent = true
 }
@@ -139,9 +149,33 @@ func (cc *codeCatcher) Flush() {
 		return
 	}
 
+	cc.flushResponseWriter()
+}
+
+func (cc *codeCatcher) flushResponseWriter() {
 	if flusher, ok := cc.responseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// isStreaming tells whether a response is a stream that must reach the client
+// write by write: a text/event-stream, or a body without Content-Length. It is
+// the rule of httputil.ReverseProxy, which flushes such a response after each
+// write.
+//
+// Under Yaegi, Traefik's reverse proxy never reaches the Flush method of the
+// codeCatcher: Yaegi hands the codeCatcher to compiled code as its composed
+// ResponseWriter+Hijacker wrapper, which has no Flush (so connection upgrades
+// work, but flushes are lost). The codeCatcher therefore flushes these
+// responses itself after each write; a response with a Content-Length is left
+// to the buffering of net/http.
+func isStreaming(header http.Header) bool {
+	mediaType, _, err := mime.ParseMediaType(header.Get("Content-Type"))
+	if err == nil && mediaType == "text/event-stream" {
+		return true
+	}
+
+	return header.Get("Content-Length") == ""
 }
 
 func (cc *codeCatcher) getCode() int {
